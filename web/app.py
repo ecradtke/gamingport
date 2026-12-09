@@ -290,26 +290,35 @@ def count_prompt_tokens(api: str, system_prompt: str, user_prompt: str):
 
 
 def fit_prompt_exact(api: str, system_prompt: str, question: str, docs, metas, budget_tokens: int):
-    """fit_prompt(), then checked with the model's real tokenizer: if the real prompt is over the allowance the
-    excerpt budget is scaled down and the prompt rebuilt, so the prompt sent really fits the slider value."""
+    """fit_prompt() sized with the character estimate, then corrected with the model's real tokenizer.
+
+    The excerpt budget is scaled down when the real prompt is over the allowance, and scaled up when the estimate
+    left room unused while excerpts were still left out (for English news text the estimate overshoots, so
+    without this a 14K allowance could send a 12K prompt and drop excerpts that fit). Returns the largest prompt
+    that really fits."""
     est_budget = budget_tokens
     prompt, info = fit_prompt(system_prompt, question, docs, metas, est_budget)
-    for _ in range(5):
+    best = None
+    for _ in range(6):
         real = count_prompt_tokens(api, system_prompt, prompt)
         if real is None:
-            return prompt, info
-        info["total"] = real
-        info["exact"] = True
-        if real <= budget_tokens or not docs or info.get("used", 0) <= 1 and not info.get("limit"):
             break
-        est_budget = max(BUDGET_MIN // 4, int(est_budget * budget_tokens / real * 0.98))
+        info.update(total=real, exact=True, budget=budget_tokens)
+        if real <= budget_tokens:
+            if best is None or real > best[1]["total"]:
+                best = (prompt, info)
+            left_out = bool(docs) and (info.get("used", 0) < len(docs) or bool(info.get("limit")))
+            if not left_out or real >= budget_tokens * 0.97:
+                break
+        elif not docs or info.get("used", 0) <= 1 and not info.get("limit"):
+            break   # nothing left to cut: send it as it is
+        new_est = max(BUDGET_MIN // 4, int(est_budget * budget_tokens / real * 0.98))
+        if new_est == est_budget:
+            break
+        est_budget = new_est
         prompt, info = fit_prompt(system_prompt, question, docs, metas, est_budget)
         info["budget"] = budget_tokens
-    else:
-        real = count_prompt_tokens(api, system_prompt, prompt)
-        if real is not None:
-            info["total"], info["exact"] = real, True
-    return prompt, info
+    return best or (prompt, info)
 
 
 def render_query_stats(st_stats):
@@ -336,14 +345,19 @@ def render_query_stats(st_stats):
         )
         pb = st_stats.get("prompt")
         if pb:
+            _est_sum = sum(int(pb.get(k) or 0) for k in ("system", "question", "excerpts", "overhead"))
             st.markdown(
-                "**Prompt token budget** (estimated)\n\n"
+                "**Prompt token budget** (parts estimated from characters"
+                + (", total counted exactly" if pb.get("exact") else "") + ")\n\n"
                 "| Part | Tokens |\n|---|---|\n"
                 f"| System prompt | {pb.get('system', 0):,} |\n"
                 f"| Question{' (shortened to fit)' if pb.get('question_trimmed') else ''} | {pb.get('question', 0):,} |\n"
                 f"| Retrieved excerpts | {pb.get('excerpts', 0):,} |\n"
                 f"| Template overhead | {pb.get('overhead', 0):,} |\n"
-                f"| **Total** | **{pb.get('total', 0):,}** of {pb.get('budget', 0):,} |"
+                + (f"| Sum of the estimates above | {_est_sum:,} |\n"
+                   f"| **Exact total** (the model's own tokenizer) | **{pb.get('total', 0):,}** of {pb.get('budget', 0):,} |"
+                   if pb.get("exact") else
+                   f"| **Total** | **{pb.get('total', 0):,}** of {pb.get('budget', 0):,} |")
             )
         if r and not r.get("retrieved"):
             st.markdown(f"**Retrieval:** no excerpts retrieved (Top K {r.get('top_k', '?')}).")

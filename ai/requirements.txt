@@ -1,0 +1,9 @@
+# K13 AI server for the NVIDIA PC. Chat runs in llama.cpp's llama-server (CUDA build, installed by
+# scripts\install-llama.ps1) and embeddings come from the K13 over the LAN, so no PyTorch or CUDA toolkit is needed
+# in Python: the NVIDIA driver plus llama.cpp's bundled CUDA runtime DLLs do the GPU work.
+fastapi
+uvicorn[standard]
+pydantic
+huggingface-hub
+requests
+psutil

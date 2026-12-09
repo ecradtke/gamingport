@@ -19,7 +19,7 @@ import signal
 import subprocess
 import threading
 import time
-from typing import Callable, Dict, Iterator, List, Optional
+from typing import Callable, Dict, Iterable, Iterator, List, Optional
 
 import requests
 
@@ -555,20 +555,46 @@ class LlamaServer:
         with requests.post(f"{BASE_URL}/completion", json=body, stream=True, timeout=(10, 1800)) as r:
             if r.status_code != 200:
                 raise RuntimeError(f"llama-server HTTP {r.status_code}: {r.text[:300]}")
-            for raw in r.iter_lines(decode_unicode=True):
+            for data in sse_data_lines(r.iter_content(chunk_size=None)):
                 if cancelled():
                     return
-                if not raw or not raw.startswith("data:"):
-                    continue
-                data = raw[5:].strip()
                 if data == "[DONE]":
                     return
-                chunk = json.loads(data)
+                try:
+                    chunk = json.loads(data)
+                except ValueError as e:
+                    # Never fail a whole answer over one unreadable event: log it and keep streaming.
+                    logger.warning(f"[llama] skipped an unreadable stream event ({e}): {data[:200]!r}")
+                    continue
                 if "error" in chunk:
                     raise RuntimeError(str(chunk["error"])[:300])
                 yield chunk
                 if chunk.get("stop"):
                     return
+
+
+def sse_data_lines(chunks: Iterable[bytes]) -> Iterator[str]:
+    """The payloads of the `data:` lines of a server-sent-event byte stream.
+
+    Lines are split on b"\n" only, on the raw bytes. requests' iter_lines(decode_unicode=True) uses str.splitlines(),
+    which also breaks at U+2028, U+2029 and U+0085: characters JSON does not escape, which llama-server sends raw
+    inside strings (news excerpts echoed in the final chunk's "prompt" field, or generated text). That cut one JSON
+    event in two and failed the answer with "Unterminated string starting at ..."."""
+    buf = b""
+    for part in chunks:
+        if not part:
+            continue
+        buf += part
+        while True:
+            nl = buf.find(b"\n")
+            if nl < 0:
+                break
+            line, buf = buf[:nl].rstrip(b"\r"), buf[nl + 1:]
+            if line.startswith(b"data:"):
+                yield line[5:].strip().decode("utf-8", errors="replace")
+    line = buf.rstrip(b"\r")
+    if line.startswith(b"data:"):
+        yield line[5:].strip().decode("utf-8", errors="replace")
 
 
 class ThinkFilter:
